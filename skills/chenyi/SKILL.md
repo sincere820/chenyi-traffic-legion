@@ -1,5 +1,5 @@
 ---
-name: chenyi-traffic-engine
+name: chenyi
 description: 陈一通用短视频流量生产与分发工作流（陈一流量军团）。统一串联「自动爆款标题 → ai-video-creation（多底片/数字人生成）→ chenyi-editing（多风格去重精剪）→ auto-publish（大小号矩阵筛选与发布指令）」。支持多 IP 配置切换（默认内置禹橙 IP，可扩展至张琦、臧其超等任意 IP）。当用户提到“陈一流量军团”“陈一流量”“全流程出片”或指定某 IP 批量生产短视频时使用。
 metadata:
   version: "1.0.0"

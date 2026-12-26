@@ -15,5 +15,5 @@
 
 ## 技能目录
 
-- [skills/chenyi-traffic-engine/SKILL.md](skills/chenyi-traffic-engine/SKILL.md)
+- [skills/chenyi/SKILL.md](skills/chenyi/SKILL.md)
 - [skills/auto-publish/SKILL.md](skills/auto-publish/SKILL.md)
