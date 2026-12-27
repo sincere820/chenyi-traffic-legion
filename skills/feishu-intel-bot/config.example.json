@@ -1,0 +1,27 @@
+{
+  "enabled": false,
+  "app_id": "cli_YOUR_APP_ID",
+  "app_secret": "YOUR_APP_SECRET",
+  "reply_text": "已同步写入 ✅",
+  "inbox_jsonl": "E:\\EAntigravityProjects\\情报收件箱.jsonl",
+  "bitable": {
+    "enabled": false,
+    "app_token": "",
+    "table_id": "",
+    "text_field": "文案内容",
+    "time_field": "采集时间",
+    "source_field": "来源"
+  },
+  "docx": {
+    "enabled": false,
+    "document_id": ""
+  },
+  "auto_trigger": {
+    "enabled": false,
+    "min_length": 10,
+    "ignore_prefixes": ["测试", "test", "备注", "#仅记录"],
+    "model": "flash",
+    "tags": ["feishu-intel", "chenyi"]
+  },
+  "on_message_hook": ""
+}

@@ -1,0 +1,502 @@
+"""Feishu long-connection (WebSocket) intel collector bot using official lark-oapi SDK.
+
+Flow:
+  Receive im.message.receive_v1 -> dedupe by message_id
+    -> write to local intel inbox JSONL
+    -> (optional) write to Feishu Bitable / Docx
+    -> (optional) append to Obsidian if ~/.chenyi/config.json enables obsidian_archive
+    -> (optional) auto-trigger a live Antigravity conversation via ConversationService/CreateConversation
+    -> (optional) invoke local hook command via stdin JSON
+    -> reply confirmation message in Feishu chat.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+DEFAULT_FEISHU_CFG = Path.home() / ".chenyi" / "feishu.json"
+DEFAULT_GLOBAL_CFG = Path.home() / ".chenyi" / "config.json"
+DEFAULT_BRIDGE_CFG = Path.home() / ".chenyi" / "antigravity_bridge.json"
+STARTUP_DIR = Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
+STARTUP_VBS = STARTUP_DIR / "陈一情报收集助手.vbs"
+SEEN_MAX = 500
+
+DEFAULT_PROMPT_TEMPLATE = (
+    "【飞书机器人实时触发任务】收到标题与文案（时间：{received_at}）：\n\n"
+    "{text}\n\n"
+    "用户已授权全自动执行「陈一流量军团（`chenyi`）」标准全流程，请严格按顺序完成：\n"
+    "1. **解析标题与文案**：提取用户提供的标题与完整逐字稿；若缺标签则补 4–6 个精准标签；若缺标题先调用 `自动爆款标题`。\n"
+    "2. **自动生成 8 个不同形象数字人底片**：调用 `ai-video-creation` + `元梦客`（默认语速 1.1、主力音色 1280、8 个不同形象），落盘项目 `raw_inputs\\` 并查询一知最新余额。\n"
+    "3. **剪辑前先调用运营skills（`auto-publish`）**：按严格 `P1–P8` 优先级与跨选题拉丁方轮换防同质化规则确定每个版本的归属账号，优先把最好的风格、`bgm` 和 `B-roll` 素材分配给大号（`P1–P4`）。\n"
+    "4. **严格调用 `chenyi-editing` 完成 8 版本去重精剪**（严禁重复以往错误）：\n"
+    "   - 强制**简体中文**字幕、意群断句（<=13字/屏）、**无标点符号**、对照原逐字稿修正 ASR 同音错词；\n"
+    "   - 开头零等待（<=0.03s），收紧 >0.2s 停顿，清理片尾空帧；\n"
+    "   - B-roll 视觉匹配必做关键帧抽审、<0.6 置信度门控、连续3镜头防单调、1.5–3.5s 快切、不加解释性小字、跨版本 `audit_broll_variants.py` 零重复；\n"
+    "   - `host_framing` 居中微调、混音 BGM 低于人声 14dB、首帧封面**全部统一采用默认红色封面**（`E:\\DYuchengMediaLibrary\\assets_cover\\1封面.jpg`，待用户后续通知多版本封面后再切换）；\n"
+    "   - 正式 `.mp4`（命名 `V几_对应账号名#标签.mp4`）输出到 `E:\\禹橙IP视频\\`（净空无 `.json`），无 BGM 无封面备份留存项目目录，并确保 `finalize_delivery.py` 自动登记 `待发视频台账.md`（及按开关归档 Obsidian）。\n"
+    "5. **交付时再次调用运营skills（`auto-publish`）**：按已验证标准格式输出完整结果（在线预览蓝链、一知最新余额、成片与备份路径、账号映射表、可直接复制给 Codex `skydive` 的发布指令：封面默认不变/地点广州市/原创不勾选、质量检查记录）。"
+)
+
+
+def load_json(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {}
+    try:
+        return json.loads(path.read_text(encoding="utf-8-sig"))
+    except Exception as exc:
+        print(f"[WARN] Failed to parse {path}: {exc}", flush=True)
+        return {}
+
+
+def save_json(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def sync_bridge_from_env() -> bool:
+    """Persist current Antigravity LS address & CSRF token for startup-launched bot."""
+    addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+    csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+    proj = os.environ.get("ANTIGRAVITY_PROJECT_ID", "").strip()
+    if addr and csrf:
+        save_json(
+            DEFAULT_BRIDGE_CFG,
+            {
+                "ls_address": addr,
+                "csrf_token": csrf,
+                "project_id": proj,
+                "updated_at": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            },
+        )
+        return True
+    return False
+
+
+def get_bridge_credentials() -> tuple[str, str, str]:
+    addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+    csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+    proj = os.environ.get("ANTIGRAVITY_PROJECT_ID", "").strip()
+    if addr and csrf:
+        return addr, csrf, proj
+    cached = load_json(DEFAULT_BRIDGE_CFG)
+    return (
+        str(cached.get("ls_address") or "").strip(),
+        str(cached.get("csrf_token") or "").strip(),
+        str(cached.get("project_id") or "").strip(),
+    )
+
+
+def load_config(config_path: Path) -> dict[str, Any]:
+    cfg = load_json(config_path)
+    cfg.setdefault("enabled", True)
+    cfg["app_id"] = os.environ.get("FEISHU_APP_ID") or cfg.get("app_id", "")
+    cfg["app_secret"] = os.environ.get("FEISHU_APP_SECRET") or cfg.get("app_secret", "")
+    cfg.setdefault("reply_text", "已同步写入 ✅")
+    cfg.setdefault("inbox_jsonl", r"E:\EAntigravityProjects\情报收件箱.jsonl")
+    cfg.setdefault("bitable", {"enabled": False})
+    cfg.setdefault("docx", {"enabled": False})
+    cfg.setdefault("on_message_hook", "")
+    at = cfg.get("auto_trigger")
+    if not isinstance(at, dict):
+        at = {}
+    at.setdefault("enabled", False)
+    at.setdefault("min_length", 10)
+    at.setdefault("ignore_prefixes", ["测试", "test", "备注", "#仅记录"])
+    at.setdefault("model", "flash")
+    at.setdefault("tags", ["feishu-intel", "chenyi"])
+    at.setdefault("prompt_template", DEFAULT_PROMPT_TEMPLATE)
+    cfg["auto_trigger"] = at
+    return cfg
+
+
+def is_placeholder(val: str) -> bool:
+    return (not val) or ("YOUR_" in val) or (val.endswith("xxxx"))
+
+
+def install_startup_vbs(config_path: Path) -> Path:
+    pythonw = Path(sys.executable).with_name("pythonw.exe")
+    exe = str(pythonw if pythonw.exists() else Path(sys.executable))
+    script = str(Path(__file__).resolve())
+    cmd = f'"{exe}" "{script}" --config "{config_path.resolve()}"'
+    vbs = (
+        'Set WshShell = CreateObject("WScript.Shell")\n'
+        f'WshShell.Run "{cmd.replace(chr(34), chr(34) * 2)}", 0, False\n'
+    )
+    STARTUP_DIR.mkdir(parents=True, exist_ok=True)
+    STARTUP_VBS.write_text(vbs, encoding="utf-16")
+    return STARTUP_VBS
+
+
+def remove_startup_vbs() -> bool:
+    if STARTUP_VBS.exists():
+        STARTUP_VBS.unlink()
+        return True
+    return False
+
+
+def append_local_inbox(inbox_path: Path, payload: dict[str, Any]) -> str:
+    inbox_path.parent.mkdir(parents=True, exist_ok=True)
+    with inbox_path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    return "本地情报收件箱"
+
+
+def maybe_append_obsidian(text: str, ts: str) -> str | None:
+    gcfg = load_json(DEFAULT_GLOBAL_CFG)
+    enabled = os.environ.get("CHENYI_OBSIDIAN_ARCHIVE") == "1" or bool(gcfg.get("obsidian_archive"))
+    if not enabled:
+        return None
+    obs_path_raw = gcfg.get("obsidian_archive_path") or ""
+    if not obs_path_raw:
+        return None
+    obs_path = Path(obs_path_raw)
+    if not obs_path.parent.exists():
+        return None
+    block = f"\n\n## {ts} · 飞书情报采集\n\n{text.strip()}\n"
+    with obs_path.open("a", encoding="utf-8") as f:
+        f.write(block)
+    return "Obsidian"
+
+
+def maybe_trigger_antigravity(cfg: dict[str, Any], text: str, ts: str) -> str | None:
+    at = cfg.get("auto_trigger") or {}
+    if not at.get("enabled"):
+        return None
+    stripped = text.strip()
+    if len(stripped) < int(at.get("min_length", 10)):
+        print(f"[SKIP-TRIGGER] Message too short ({len(stripped)} chars).", flush=True)
+        return None
+    for prefix in at.get("ignore_prefixes") or []:
+        if prefix and stripped.lower().startswith(str(prefix).lower()):
+            print(f"[SKIP-TRIGGER] Matched ignore prefix: {prefix}", flush=True)
+            return None
+
+    addr, csrf, proj = get_bridge_credentials()
+    if not addr or not csrf:
+        print("[WARN] Antigravity bridge address/token missing; queued in inbox only.", flush=True)
+        return "待打开Antigravity后处理"
+
+    first_line = stripped.splitlines()[0][:24]
+    title = f"飞书情报：{first_line}"
+    tpl = at.get("prompt_template") or DEFAULT_PROMPT_TEMPLATE
+    prompt = tpl.replace("{received_at}", ts).replace("{text}", stripped)
+
+    body: dict[str, Any] = {
+        "title": title,
+        "model": at.get("model") or "flash",
+        "tags": at.get("tags") or ["feishu-intel", "chenyi"],
+        "prompt": [{"text": prompt}],
+    }
+    if proj:
+        body["projectId"] = proj
+
+    url = f"http://{addr}/product.v1.ConversationService/CreateConversation"
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Connect-Protocol-Version": "1",
+            "x-antigravity-csrf-token": csrf,
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            resp_data = json.loads(resp.read().decode("utf-8"))
+            conv_id = ((resp_data.get("conversation") or {}).get("id")) or ""
+            print(f"[TRIGGERED] Created Antigravity conversation: {conv_id} ({title})", flush=True)
+            return "已自动触发Antigravity全流程"
+    except urllib.error.URLError as exc:
+        print(f"[ERROR] Failed to trigger Antigravity ({addr}): {exc}", flush=True)
+        return "Antigravity未响应(已入队)"
+    except Exception as exc:
+        print(f"[ERROR] Unexpected trigger error: {exc}", flush=True)
+        return "触发异常(已入队)"
+
+
+def write_bitable(client: Any, cfg: dict[str, Any], text: str, ts: str) -> str | None:
+    bt = cfg.get("bitable") or {}
+    if not bt.get("enabled"):
+        return None
+    app_token = (bt.get("app_token") or "").strip()
+    table_id = (bt.get("table_id") or "").strip()
+    if not app_token or not table_id:
+        return None
+    from lark_oapi.api.bitable.v1 import AppTableRecord, CreateAppTableRecordRequest
+
+    fields: dict[str, Any] = {bt.get("text_field") or "文案内容": text}
+    if bt.get("time_field"):
+        fields[bt["time_field"]] = ts
+    if bt.get("source_field"):
+        fields[bt["source_field"]] = "飞书机器人"
+
+    req = (
+        CreateAppTableRecordRequest.builder()
+        .app_token(app_token)
+        .table_id(table_id)
+        .request_body(AppTableRecord.builder().fields(fields).build())
+        .build()
+    )
+    resp = client.bitable.v1.app_table_record.create(req)
+    if not resp.success():
+        print(f"[ERROR] Bitable write failed: code={resp.code}, msg={resp.msg}", flush=True)
+        return None
+    return "多维表格"
+
+
+def write_docx(client: Any, cfg: dict[str, Any], text: str, ts: str) -> str | None:
+    dc = cfg.get("docx") or {}
+    if not dc.get("enabled"):
+        return None
+    doc_id = (dc.get("document_id") or "").strip()
+    if not doc_id:
+        return None
+    from lark_oapi.api.docx.v1 import (
+        Block,
+        CreateDocumentBlockChildrenRequest,
+        CreateDocumentBlockChildrenRequestBody,
+        Text,
+        TextElement,
+        TextRun,
+    )
+
+    content = f"[{ts}] {text.strip()}"
+    block = (
+        Block.builder()
+        .block_type(2)
+        .text(
+            Text.builder()
+            .elements([TextElement.builder().text_run(TextRun.builder().content(content).build()).build()])
+            .build()
+        )
+        .build()
+    )
+    req = (
+        CreateDocumentBlockChildrenRequest.builder()
+        .document_id(doc_id)
+        .block_id(doc_id)
+        .request_body(CreateDocumentBlockChildrenRequestBody.builder().children([block]).build())
+        .build()
+    )
+    resp = client.docx.v1.document_block_children.create(req)
+    if not resp.success():
+        print(f"[ERROR] Docx write failed: code={resp.code}, msg={resp.msg}", flush=True)
+        return None
+    return "云文档"
+
+
+def reply_message(client: Any, message_id: str, text: str) -> None:
+    from lark_oapi.api.im.v1 import ReplyMessageRequest, ReplyMessageRequestBody
+
+    req = (
+        ReplyMessageRequest.builder()
+        .message_id(message_id)
+        .request_body(
+            ReplyMessageRequestBody.builder()
+            .msg_type("text")
+            .content(json.dumps({"text": text}, ensure_ascii=False))
+            .build()
+        )
+        .build()
+    )
+    resp = client.im.v1.message.reply(req)
+    if not resp.success():
+        print(f"[ERROR] Reply failed: code={resp.code}, msg={resp.msg}", flush=True)
+
+
+def run_hook(hook_cmd: str, payload: dict[str, Any]) -> None:
+    if not hook_cmd.strip():
+        return
+    try:
+        subprocess.Popen(
+            hook_cmd,
+            shell=True,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ).communicate(input=json.dumps(payload, ensure_ascii=False).encode("utf-8"), timeout=2)
+    except Exception as exc:
+        print(f"[WARN] Hook invocation failed: {exc}", flush=True)
+
+
+def extract_text(msg_type: str, content_raw: str) -> str:
+    if msg_type == "text":
+        try:
+            return str(json.loads(content_raw).get("text", "")).strip()
+        except Exception:
+            return content_raw.strip()
+    return f"[{msg_type}] {content_raw}".strip()
+
+
+def print_status(cfg: dict[str, Any], config_path: Path) -> int:
+    addr, csrf, _ = get_bridge_credentials()
+    print(f"Config file: {config_path} ({'exists' if config_path.exists() else 'missing'})")
+    print(f"Bot enabled switch: {bool(cfg.get('enabled', True))}")
+    print(f"app_id: {'OK' if not is_placeholder(cfg['app_id']) else 'MISSING / PLACEHOLDER'}")
+    print(f"app_secret: {'OK' if not is_placeholder(cfg['app_secret']) else 'MISSING / PLACEHOLDER'}")
+    print(f"inbox_jsonl: {cfg['inbox_jsonl']}")
+    print(f"auto_trigger enabled: {bool((cfg.get('auto_trigger') or {}).get('enabled'))}")
+    print(f"antigravity_bridge: {'READY' if (addr and csrf) else 'NOT_CACHED'}")
+    print(f"startup_autostart: {'ENABLED' if STARTUP_VBS.exists() else 'DISABLED'} ({STARTUP_VBS})")
+    gcfg = load_json(DEFAULT_GLOBAL_CFG)
+    print(f"obsidian_archive (from global config): {bool(gcfg.get('obsidian_archive'))}")
+    try:
+        import lark_oapi  # noqa: F401
+        print("lark-oapi SDK: INSTALLED")
+    except ImportError:
+        print("lark-oapi SDK: MISSING (run: pip install lark-oapi)")
+        return 1
+    if is_placeholder(cfg["app_id"]) or is_placeholder(cfg["app_secret"]):
+        return 2
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Feishu long-connection intel bot (ChenI AI OS)")
+    parser.add_argument("--config", type=Path, default=DEFAULT_FEISHU_CFG, help="Path to feishu.json")
+    parser.add_argument("--check", action="store_true", help="Check config, switch, and SDK status")
+    parser.add_argument("--status", action="store_true", help="Alias for --check")
+    parser.add_argument("--enable", action="store_true", help="Enable bot switch and Windows startup autostart")
+    parser.add_argument("--disable", action="store_true", help="Disable bot switch and remove Windows startup autostart")
+    parser.add_argument("--sync-bridge", action="store_true", help="Cache current Antigravity LS env vars to bridge file")
+    args = parser.parse_args()
+
+    if args.sync_bridge:
+        ok = sync_bridge_from_env()
+        print("BRIDGE_SYNCED" if ok else "BRIDGE_ENV_MISSING")
+        return 0 if ok else 1
+
+    # Always keep bridge fresh if launched inside Antigravity
+    sync_bridge_from_env()
+
+    if args.enable:
+        raw = load_json(args.config)
+        raw["enabled"] = True
+        save_json(args.config, raw)
+        vbs_path = install_startup_vbs(args.config)
+        print(f"ENABLED: bot switch=true, startup={vbs_path}")
+        return 0
+
+    if args.disable:
+        raw = load_json(args.config)
+        raw["enabled"] = False
+        save_json(args.config, raw)
+        removed = remove_startup_vbs()
+        print(f"DISABLED: bot switch=false, startup_removed={removed}")
+        return 0
+
+    cfg = load_config(args.config)
+    if args.check or args.status:
+        return print_status(cfg, args.config)
+
+    if not cfg.get("enabled", True):
+        print("[STOPPED] Bot switch is disabled (enabled=false) in feishu.json. Run with --enable to turn on.", flush=True)
+        return 0
+
+    if is_placeholder(cfg["app_id"]) or is_placeholder(cfg["app_secret"]):
+        print(
+            f"[ERROR] Please configure real app_id and app_secret in {args.config} "
+            "(or set FEISHU_APP_ID / FEISHU_APP_SECRET env vars).",
+            file=sys.stderr,
+        )
+        return 2
+
+    import lark_oapi as lark
+    from lark_oapi.api.im.v1 import P2ImMessageReceiveV1
+
+    api_client = (
+        lark.Client.builder()
+        .app_id(cfg["app_id"])
+        .app_secret(cfg["app_secret"])
+        .log_level(lark.LogLevel.INFO)
+        .build()
+    )
+
+    seen_ids: list[str] = []
+    seen_set: set[str] = set()
+    inbox_path = Path(cfg["inbox_jsonl"])
+
+    def on_message(data: P2ImMessageReceiveV1) -> None:
+        event = data.event
+        if not event or not event.message:
+            return
+        msg = event.message
+        msg_id = msg.message_id or ""
+        if msg_id in seen_set:
+            return
+        if msg_id:
+            seen_set.add(msg_id)
+            seen_ids.append(msg_id)
+            if len(seen_ids) > SEEN_MAX:
+                old = seen_ids.pop(0)
+                seen_set.discard(old)
+
+        text = extract_text(msg.message_type or "", msg.content or "")
+        if not text:
+            return
+
+        ts = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        payload = {
+            "received_at": ts,
+            "message_id": msg_id,
+            "chat_id": msg.chat_id or "",
+            "chat_type": msg.chat_type or "",
+            "message_type": msg.message_type or "",
+            "text": text,
+        }
+        print(f"[RECV] {ts} | {msg_id} | {text[:80]}", flush=True)
+
+        targets: list[str] = []
+        targets.append(append_local_inbox(inbox_path, payload))
+
+        bt_res = write_bitable(api_client, cfg, text, ts)
+        if bt_res:
+            targets.append(bt_res)
+
+        dc_res = write_docx(api_client, cfg, text, ts)
+        if dc_res:
+            targets.append(dc_res)
+
+        obs_res = maybe_append_obsidian(text, ts)
+        if obs_res:
+            targets.append(obs_res)
+
+        trig_res = maybe_trigger_antigravity(cfg, text, ts)
+        if trig_res:
+            targets.append(trig_res)
+
+        run_hook(cfg.get("on_message_hook") or "", payload)
+
+        reply_tpl = cfg.get("reply_text") or "已同步写入 ✅"
+        suffix = f"（{'、'.join(targets)}）" if targets else ""
+        reply_message(api_client, msg_id, f"{reply_tpl}{suffix}")
+
+    handler = (
+        lark.EventDispatcherHandler.builder("", "")
+        .register_p2_im_message_receive_v1(on_message)
+        .build()
+    )
+
+    ws_client = lark.ws.Client(
+        cfg["app_id"],
+        cfg["app_secret"],
+        event_handler=handler,
+        log_level=lark.LogLevel.INFO,
+    )
+    print("[START] Feishu long-connection bot listening for im.message.receive_v1 ...", flush=True)
+    ws_client.start()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
