@@ -87,3 +87,31 @@ python scripts/feishu_bot.py
 5. **交付时再次调运营skills（`auto-publish`）**：输出在线预览蓝链、一知余额、成片与备份路径、账号映射表、可直接复制给 Codex `skydive` 的发布指令（封面默认不变、地点 `广州市`、原创不勾选）、质量检查记录。
 
 > **重启提示**：开机自启后 `feishu_bot.py` 会自动读取 `~/.chenyi/antigravity_bridge.json` 中缓存的连接地址；若 Antigravity 尚未打开或已重启刷新了连接 Token，消息会**安全落盘排队在 `情报收件箱.jsonl`**，不会丢失任何一条文案。在 Antigravity 内重新打开监听或执行 `--sync-bridge` 即可刷新桥接。
+
+---
+
+## 四、触发机制详解：如何触发 Antigravity 与 Codex
+
+### 1. 如何实时触发 Antigravity（当前默认方案）
+1. `feishu_bot.py` 通过飞书官方 `lark-oapi` WebSocket 长连接收到 `im.message.receive_v1` 事件。
+2. 先完成本地落盘（`情报收件箱.jsonl`）及可选 Obsidian / 多维表格 / 云文档写入。
+3. 随后直接向 **Antigravity 内置本地 HTTP+JSON 接口**发起 `POST` 请求：
+   ```text
+   POST http://<ANTIGRAVITY_LS_ADDRESS>/product.v1.ConversationService/CreateConversation
+   Headers:
+     Content-Type: application/json
+     Connect-Protocol-Version: 1
+     x-antigravity-csrf-token: <ANTIGRAVITY_CSRF_TOKEN>
+   ```
+   （优先读环境变量，开机自启无环境变量时自动回退读取 `~/.chenyi/antigravity_bridge.json` 缓存。）
+4. 接口会在 Antigravity 左侧对话列表**立即新建一个对话**（标题 `飞书情报：<首行标题>`），并把完整任务指令喂进去直接开跑 5 环全流程。
+
+### 2. 如果需要触发 Codex，要不要新建一个飞书机器人？
+**结论：不需要新建！一个飞书机器人就能同时调度 Antigravity 和 Codex。**
+
+| 方式 | 是否需要新建机器人 | 适用场景 | 实现方式 |
+| :--- | :--- | :--- | :--- |
+| **同bot分流（推荐）** | **不需要** | 日常最省事，只维护一个应用和一套密钥 | 在 `feishu_bot.py` 里按 `on_message_hook` 或前缀路由（如默认发 Antigravity，`@codex` / `#codex` 开头调本机 `codex exec` 非交互命令） |
+| **双bot隔离（可选）** | 需要建第 2 个应用 | 想在飞书里用两个完全独立的聊天窗口分开管理两套任务 | 复制一份 `feishu_bot.py` + 独立的 `feishu_codex.json`，各自连各自的长连接 |
+
+> **说明**：同一份机器人脚本本身就是跨 Agent 的“总入口”，它只负责接收、落盘、去重和转发；下游无论是调 Antigravity 的 `ConversationService` 还是调 Codex 的 `codex exec`（填入 `on_message_hook` 即可），都不需要重复在飞书后台开第二个应用。
