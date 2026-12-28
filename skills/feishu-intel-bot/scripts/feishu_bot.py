@@ -5,8 +5,8 @@ Flow:
     -> write to local intel inbox JSONL
     -> (optional) write to Feishu Bitable / Docx
     -> (optional) append to Obsidian if ~/.chenyi/config.json enables obsidian_archive
-    -> (optional) auto-trigger a live Antigravity conversation via ConversationService/CreateConversation
-    -> (optional) invoke local hook command via stdin JSON
+    -> (optional) auto-trigger default agent (antigravity | codex | doubao | hook),
+       with per-message prefix override (@codex / @antigravity / @doubao)
     -> reply confirmation message in Feishu chat.
 """
 
@@ -16,6 +16,7 @@ import argparse
 import datetime as dt
 import json
 import os
+import shutil
 import subprocess
 import sys
 import urllib.error
@@ -29,6 +30,7 @@ DEFAULT_BRIDGE_CFG = Path.home() / ".chenyi" / "antigravity_bridge.json"
 STARTUP_DIR = Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
 STARTUP_VBS = STARTUP_DIR / "陈一情报收集助手.vbs"
 SEEN_MAX = 500
+VALID_AGENTS = ("antigravity", "codex", "doubao", "hook")
 
 DEFAULT_PROMPT_TEMPLATE = (
     "【飞书机器人实时触发任务】收到标题与文案（时间：{received_at}）：\n\n"
@@ -95,6 +97,14 @@ def get_bridge_credentials() -> tuple[str, str, str]:
     )
 
 
+def default_agents_block() -> dict[str, Any]:
+    return {
+        "antigravity": {"model": "flash", "tags": ["feishu-intel", "chenyi"]},
+        "codex": {"command": "codex exec -", "cwd": r"E:\EAntigravityProjects"},
+        "doubao": {"webhook_url": "", "command": ""},
+    }
+
+
 def load_config(config_path: Path) -> dict[str, Any]:
     cfg = load_json(config_path)
     cfg.setdefault("enabled", True)
@@ -105,15 +115,27 @@ def load_config(config_path: Path) -> dict[str, Any]:
     cfg.setdefault("bitable", {"enabled": False})
     cfg.setdefault("docx", {"enabled": False})
     cfg.setdefault("on_message_hook", "")
+
     at = cfg.get("auto_trigger")
     if not isinstance(at, dict):
         at = {}
     at.setdefault("enabled", False)
+    at.setdefault("agent", "antigravity")
     at.setdefault("min_length", 10)
     at.setdefault("ignore_prefixes", ["测试", "test", "备注", "#仅记录"])
     at.setdefault("model", "flash")
     at.setdefault("tags", ["feishu-intel", "chenyi"])
     at.setdefault("prompt_template", DEFAULT_PROMPT_TEMPLATE)
+    agents = at.get("agents")
+    if not isinstance(agents, dict):
+        agents = {}
+    for k, v in default_agents_block().items():
+        if k not in agents or not isinstance(agents[k], dict):
+            agents[k] = v
+        else:
+            for subk, subv in v.items():
+                agents[k].setdefault(subk, subv)
+    at["agents"] = agents
     cfg["auto_trigger"] = at
     return cfg
 
@@ -167,33 +189,32 @@ def maybe_append_obsidian(text: str, ts: str) -> str | None:
     return "Obsidian"
 
 
-def maybe_trigger_antigravity(cfg: dict[str, Any], text: str, ts: str) -> str | None:
+def resolve_target_agent(cfg: dict[str, Any], text: str) -> tuple[str, str]:
+    """Allow per-message @codex/@antigravity/@doubao override without changing default."""
     at = cfg.get("auto_trigger") or {}
-    if not at.get("enabled"):
-        return None
+    default_agent = str(at.get("agent") or "antigravity").lower()
     stripped = text.strip()
-    if len(stripped) < int(at.get("min_length", 10)):
-        print(f"[SKIP-TRIGGER] Message too short ({len(stripped)} chars).", flush=True)
-        return None
-    for prefix in at.get("ignore_prefixes") or []:
-        if prefix and stripped.lower().startswith(str(prefix).lower()):
-            print(f"[SKIP-TRIGGER] Matched ignore prefix: {prefix}", flush=True)
-            return None
+    lower = stripped.lower()
+    for ag in VALID_AGENTS:
+        for prefix in (f"@{ag}", f"#{ag}"):
+            if lower.startswith(prefix):
+                clean = stripped[len(prefix):].lstrip(" :：\n\t")
+                return ag, clean or stripped
+    return default_agent, stripped
 
+
+def trigger_antigravity(cfg: dict[str, Any], prompt: str, title: str) -> str:
+    at = cfg.get("auto_trigger") or {}
+    ag_cfg = (at.get("agents") or {}).get("antigravity") or {}
     addr, csrf, proj = get_bridge_credentials()
     if not addr or not csrf:
         print("[WARN] Antigravity bridge address/token missing; queued in inbox only.", flush=True)
         return "待打开Antigravity后处理"
 
-    first_line = stripped.splitlines()[0][:24]
-    title = f"飞书情报：{first_line}"
-    tpl = at.get("prompt_template") or DEFAULT_PROMPT_TEMPLATE
-    prompt = tpl.replace("{received_at}", ts).replace("{text}", stripped)
-
     body: dict[str, Any] = {
         "title": title,
-        "model": at.get("model") or "flash",
-        "tags": at.get("tags") or ["feishu-intel", "chenyi"],
+        "model": ag_cfg.get("model") or at.get("model") or "flash",
+        "tags": ag_cfg.get("tags") or at.get("tags") or ["feishu-intel", "chenyi"],
         "prompt": [{"text": prompt}],
     }
     if proj:
@@ -214,14 +235,126 @@ def maybe_trigger_antigravity(cfg: dict[str, Any], text: str, ts: str) -> str | 
         with urllib.request.urlopen(req, timeout=15) as resp:
             resp_data = json.loads(resp.read().decode("utf-8"))
             conv_id = ((resp_data.get("conversation") or {}).get("id")) or ""
-            print(f"[TRIGGERED] Created Antigravity conversation: {conv_id} ({title})", flush=True)
+            print(f"[TRIGGERED:antigravity] {conv_id} ({title})", flush=True)
             return "已自动触发Antigravity全流程"
     except urllib.error.URLError as exc:
         print(f"[ERROR] Failed to trigger Antigravity ({addr}): {exc}", flush=True)
         return "Antigravity未响应(已入队)"
     except Exception as exc:
-        print(f"[ERROR] Unexpected trigger error: {exc}", flush=True)
+        print(f"[ERROR] Unexpected Antigravity trigger error: {exc}", flush=True)
         return "触发异常(已入队)"
+
+
+def trigger_codex(cfg: dict[str, Any], prompt: str, title: str) -> str:
+    at = cfg.get("auto_trigger") or {}
+    codex_cfg = (at.get("agents") or {}).get("codex") or {}
+    cmd = (codex_cfg.get("command") or "codex exec -").strip()
+    exe_name = cmd.split()[0]
+    if not shutil.which(exe_name) and not Path(exe_name).exists():
+        print(f"[WARN] Codex executable '{exe_name}' not found; queued in inbox.", flush=True)
+        return "Codex未在PATH找到(已入队收件箱)"
+
+    cwd = codex_cfg.get("cwd") or str(Path.home())
+    if not Path(cwd).exists():
+        cwd = str(Path.home())
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            shell=True,
+            cwd=cwd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if proc.stdin:
+            proc.stdin.write(prompt.encode("utf-8"))
+            proc.stdin.close()
+        print(f"[TRIGGERED:codex] pid={proc.pid} ({title})", flush=True)
+        return "已自动触发Codex全流程"
+    except Exception as exc:
+        print(f"[ERROR] Failed to launch Codex: {exc}", flush=True)
+        return "Codex启动异常(已入队)"
+
+
+def trigger_doubao(cfg: dict[str, Any], prompt: str, payload: dict[str, Any]) -> str:
+    at = cfg.get("auto_trigger") or {}
+    db_cfg = (at.get("agents") or {}).get("doubao") or {}
+    webhook = (db_cfg.get("webhook_url") or "").strip()
+    cmd = (db_cfg.get("command") or "").strip()
+
+    if webhook:
+        try:
+            body = json.dumps({"prompt": prompt, **payload}, ensure_ascii=False).encode("utf-8")
+            req = urllib.request.Request(
+                webhook,
+                data=body,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=10):
+                pass
+            print(f"[TRIGGERED:doubao:webhook] {webhook}", flush=True)
+            return "已自动转发豆包Webhook"
+        except Exception as exc:
+            print(f"[ERROR] Doubao webhook failed: {exc}", flush=True)
+            return "豆包Webhook异常(已入队)"
+
+    if cmd:
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                shell=True,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            if proc.stdin:
+                proc.stdin.write(prompt.encode("utf-8"))
+                proc.stdin.close()
+            print(f"[TRIGGERED:doubao:cmd] pid={proc.pid}", flush=True)
+            return "已自动触发豆包脚本"
+        except Exception as exc:
+            print(f"[ERROR] Doubao command failed: {exc}", flush=True)
+            return "豆包脚本异常(已入队)"
+
+    print("[WARN] Doubao has no local CLI/webhook configured; queued in inbox.", flush=True)
+    return "已入队(豆包需配置webhook_url或command)"
+
+
+def dispatch_agent(cfg: dict[str, Any], raw_text: str, ts: str, payload: dict[str, Any]) -> str | None:
+    at = cfg.get("auto_trigger") or {}
+    if not at.get("enabled"):
+        return None
+
+    target_agent, clean_text = resolve_target_agent(cfg, raw_text)
+    if len(clean_text) < int(at.get("min_length", 10)):
+        print(f"[SKIP-TRIGGER] Message too short ({len(clean_text)} chars).", flush=True)
+        return None
+    for prefix in at.get("ignore_prefixes") or []:
+        if prefix and clean_text.lower().startswith(str(prefix).lower()):
+            print(f"[SKIP-TRIGGER] Matched ignore prefix: {prefix}", flush=True)
+            return None
+
+    first_line = clean_text.splitlines()[0][:24]
+    title = f"飞书情报：{first_line}"
+    tpl = at.get("prompt_template") or DEFAULT_PROMPT_TEMPLATE
+    prompt = tpl.replace("{received_at}", ts).replace("{text}", clean_text)
+
+    if target_agent == "antigravity":
+        return trigger_antigravity(cfg, prompt, title)
+    if target_agent == "codex":
+        return trigger_codex(cfg, prompt, title)
+    if target_agent == "doubao":
+        return trigger_doubao(cfg, prompt, payload)
+    if target_agent == "hook":
+        hook_cmd = (cfg.get("on_message_hook") or "").strip()
+        if hook_cmd:
+            run_hook(hook_cmd, {"prompt": prompt, **payload})
+            return "已触发自定义Hook"
+        return "未配置on_message_hook(已入队)"
+
+    print(f"[WARN] Unknown agent '{target_agent}', falling back to antigravity.", flush=True)
+    return trigger_antigravity(cfg, prompt, title)
 
 
 def write_bitable(client: Any, cfg: dict[str, Any], text: str, ts: str) -> str | None:
@@ -340,12 +473,14 @@ def extract_text(msg_type: str, content_raw: str) -> str:
 
 def print_status(cfg: dict[str, Any], config_path: Path) -> int:
     addr, csrf, _ = get_bridge_credentials()
+    at = cfg.get("auto_trigger") or {}
     print(f"Config file: {config_path} ({'exists' if config_path.exists() else 'missing'})")
     print(f"Bot enabled switch: {bool(cfg.get('enabled', True))}")
     print(f"app_id: {'OK' if not is_placeholder(cfg['app_id']) else 'MISSING / PLACEHOLDER'}")
     print(f"app_secret: {'OK' if not is_placeholder(cfg['app_secret']) else 'MISSING / PLACEHOLDER'}")
     print(f"inbox_jsonl: {cfg['inbox_jsonl']}")
-    print(f"auto_trigger enabled: {bool((cfg.get('auto_trigger') or {}).get('enabled'))}")
+    print(f"auto_trigger enabled: {bool(at.get('enabled'))}")
+    print(f"default_agent: {at.get('agent', 'antigravity')} (options: {', '.join(VALID_AGENTS)})")
     print(f"antigravity_bridge: {'READY' if (addr and csrf) else 'NOT_CACHED'}")
     print(f"startup_autostart: {'ENABLED' if STARTUP_VBS.exists() else 'DISABLED'} ({STARTUP_VBS})")
     gcfg = load_json(DEFAULT_GLOBAL_CFG)
@@ -368,6 +503,7 @@ def main() -> int:
     parser.add_argument("--status", action="store_true", help="Alias for --check")
     parser.add_argument("--enable", action="store_true", help="Enable bot switch and Windows startup autostart")
     parser.add_argument("--disable", action="store_true", help="Disable bot switch and remove Windows startup autostart")
+    parser.add_argument("--agent", choices=VALID_AGENTS, help="Switch default target agent (antigravity|codex|doubao|hook)")
     parser.add_argument("--sync-bridge", action="store_true", help="Cache current Antigravity LS env vars to bridge file")
     args = parser.parse_args()
 
@@ -376,8 +512,17 @@ def main() -> int:
         print("BRIDGE_SYNCED" if ok else "BRIDGE_ENV_MISSING")
         return 0 if ok else 1
 
-    # Always keep bridge fresh if launched inside Antigravity
     sync_bridge_from_env()
+
+    if args.agent:
+        raw = load_json(args.config)
+        at = raw.get("auto_trigger") if isinstance(raw.get("auto_trigger"), dict) else {}
+        at["agent"] = args.agent
+        raw["auto_trigger"] = at
+        save_json(args.config, raw)
+        print(f"DEFAULT_AGENT_SWITCHED: {args.agent}")
+        if not (args.enable or args.disable or args.check or args.status):
+            return 0
 
     if args.enable:
         raw = load_json(args.config)
@@ -471,11 +616,11 @@ def main() -> int:
         if obs_res:
             targets.append(obs_res)
 
-        trig_res = maybe_trigger_antigravity(cfg, text, ts)
+        trig_res = dispatch_agent(cfg, text, ts, payload)
         if trig_res:
             targets.append(trig_res)
-
-        run_hook(cfg.get("on_message_hook") or "", payload)
+        elif cfg.get("on_message_hook"):
+            run_hook(cfg.get("on_message_hook") or "", payload)
 
         reply_tpl = cfg.get("reply_text") or "已同步写入 ✅"
         suffix = f"（{'、'.join(targets)}）" if targets else ""
@@ -493,7 +638,7 @@ def main() -> int:
         event_handler=handler,
         log_level=lark.LogLevel.INFO,
     )
-    print("[START] Feishu long-connection bot listening for im.message.receive_v1 ...", flush=True)
+    print(f"[START] Feishu bot listening (default_agent={cfg['auto_trigger']['agent']}) ...", flush=True)
     ws_client.start()
     return 0
 

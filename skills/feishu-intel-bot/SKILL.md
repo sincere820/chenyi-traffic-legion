@@ -106,12 +106,16 @@ python scripts/feishu_bot.py
    （优先读环境变量，开机自启无环境变量时自动回退读取 `~/.chenyi/antigravity_bridge.json` 缓存。）
 4. 接口会在 Antigravity 左侧对话列表**立即新建一个对话**（标题 `飞书情报：<首行标题>`），并把完整任务指令喂进去直接开跑 5 环全流程。
 
-### 2. 如果需要触发 Codex，要不要新建一个飞书机器人？
-**结论：不需要新建！一个飞书机器人就能同时调度 Antigravity 和 Codex。**
+### 2. 多 Agent 可选项与随时切换（Antigravity / Codex / 豆包）
+**结论：不需要新建飞书机器人！** 同一个飞书机器人内置 `auto_trigger.agent` 可选项（**默认 `antigravity`**），支持以下两种方式随时切换：
 
-| 方式 | 是否需要新建机器人 | 适用场景 | 实现方式 |
-| :--- | :--- | :--- | :--- |
-| **同bot分流（推荐）** | **不需要** | 日常最省事，只维护一个应用和一套密钥 | 在 `feishu_bot.py` 里按 `on_message_hook` 或前缀路由（如默认发 Antigravity，`@codex` / `#codex` 开头调本机 `codex exec` 非交互命令） |
-| **双bot隔离（可选）** | 需要建第 2 个应用 | 想在飞书里用两个完全独立的聊天窗口分开管理两套任务 | 复制一份 `feishu_bot.py` + 独立的 `feishu_codex.json`，各自连各自的长连接 |
+1. **永久切换默认 Agent**（改 `~/.chenyi/feishu.json` 的 `auto_trigger.agent`，或直接运行命令行）：
+   ```powershell
+   python scripts/feishu_bot.py --agent antigravity   # 默认：调用 Antigravity CreateConversation
+   python scripts/feishu_bot.py --agent codex         # 切换为 Codex CLI（codex exec -）
+   python scripts/feishu_bot.py --agent doubao        # 切换为 豆包（需配置 agents.doubao.webhook_url 或 command）
+   ```
+2. **单条消息临时指定（不改默认配置）**：
+   在飞书发送文案时在最前面加上 `@codex`、`@antigravity` 或 `@doubao`（如 `@codex 标题：...`），该条会临时路由到对应 Agent，下一条依然走默认 Agent。
 
-> **说明**：同一份机器人脚本本身就是跨 Agent 的“总入口”，它只负责接收、落盘、去重和转发；下游无论是调 Antigravity 的 `ConversationService` 还是调 Codex 的 `codex exec`（填入 `on_message_hook` 即可），都不需要重复在飞书后台开第二个应用。
+> **说明**：同一份机器人脚本本身就是跨 Agent 的“总入口”，它只负责接收、落盘、去重和转发；下游无论是调 Antigravity、Codex 还是豆包，都不需要在飞书后台重复开第二个应用。

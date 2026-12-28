@@ -18,10 +18,14 @@
   },
   "auto_trigger": {
     "enabled": false,
+    "agent": "antigravity",
     "min_length": 10,
     "ignore_prefixes": ["测试", "test", "备注", "#仅记录"],
-    "model": "flash",
-    "tags": ["feishu-intel", "chenyi"]
+    "agents": {
+      "antigravity": { "model": "flash", "tags": ["feishu-intel", "chenyi"] },
+      "codex": { "command": "codex exec -", "cwd": "E:\\EAntigravityProjects" },
+      "doubao": { "webhook_url": "", "command": "" }
+    }
   },
   "on_message_hook": ""
 }
