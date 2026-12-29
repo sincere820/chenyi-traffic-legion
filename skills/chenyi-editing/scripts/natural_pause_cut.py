@@ -6,7 +6,13 @@ from fractions import Fraction
 from pathlib import Path
 
 def run(argv):
-    p=subprocess.run([str(x) for x in argv],capture_output=True,text=True,encoding='utf-8',errors='replace')
+    args=[str(x) for x in argv]
+    p=subprocess.run(args,capture_output=True,text=True,encoding='utf-8',errors='replace')
+    # Preserve older FFmpeg behavior; FFmpeg 9 removed the legacy file option.
+    # Retry only that specific parse failure, keeping -n and all original paths.
+    if p.returncode and '-filter_complex_script' in args and "Unrecognized option 'filter_complex_script'" in p.stderr:
+        args[args.index('-filter_complex_script')]='-/filter_complex'
+        p=subprocess.run(args,capture_output=True,text=True,encoding='utf-8',errors='replace')
     if p.returncode: raise RuntimeError(p.stderr[-5000:])
     return p
 

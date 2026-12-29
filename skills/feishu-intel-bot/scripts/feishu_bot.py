@@ -17,6 +17,7 @@ import datetime as dt
 import json
 import os
 import shutil
+import shlex
 import subprocess
 import sys
 import urllib.error
@@ -37,7 +38,7 @@ DEFAULT_PROMPT_TEMPLATE = (
     "{text}\n\n"
     "用户已授权全自动执行「陈一流量军团（`chenyi`）」标准全流程，请严格按顺序完成：\n"
     "1. **解析标题与文案**：提取用户提供的标题与完整逐字稿；若缺标签则补 4–6 个精准标签；若缺标题先调用 `自动爆款标题`。\n"
-    "2. **自动生成 8 个不同形象数字人底片**：调用 `ai-video-creation` + `元梦客`（默认语速 1.1、主力音色 1280、8 个不同形象），落盘项目 `raw_inputs\\` 并查询一知最新余额。\n"
+    "2. **自动生成 8 个不同形象数字人底片**：调用 `ai-video-creation` + `元梦客`（默认语速 1.1、主力音色 1280），**不死板限定固定 8 个 ID**，按选题调性从全库可用形象中灵活挑选 8 个（高表现主力 `12559`、`13543`、`12323`/`12292`、`7907`、`14135`、`15259`–`15263`、`12628`/`12629`、`13544`/`13545`/`13555`–`13557`、`4866` 优先级与占比更高；`14158` 仅国风/禅意选题选；`13695`/`7596`/`11545` 减少使用；`13559`/`13558` 注意底部轻微 DJI 水印），落盘项目 `raw_inputs\\` 并查询一知最新余额。\n"
     "3. **剪辑前先调用运营skills（`auto-publish`）**：按严格 `P1–P8` 优先级与跨选题拉丁方轮换防同质化规则确定每个版本的归属账号，优先把最好的风格、`bgm` 和 `B-roll` 素材分配给大号（`P1–P4`）。\n"
     "4. **严格调用 `chenyi-editing` 完成 8 版本去重精剪**（严禁重复以往错误）：\n"
     "   - 强制**简体中文**字幕、意群断句（<=13字/屏）、**无标点符号**、对照原逐字稿修正 ASR 同音错词；\n"
@@ -249,7 +250,11 @@ def trigger_codex(cfg: dict[str, Any], prompt: str, title: str) -> str:
     at = cfg.get("auto_trigger") or {}
     codex_cfg = (at.get("agents") or {}).get("codex") or {}
     cmd = (codex_cfg.get("command") or "codex exec -").strip()
-    exe_name = cmd.split()[0]
+    args = shlex.split(cmd, posix=False)
+    if codex_cfg.get("cli_path"):
+        args[0] = codex_cfg["cli_path"]
+        prompt += f"\n本机 Python 用完整路径 {Path(sys.executable).with_name('python.exe')}，FFmpeg 在 E:/DYuchengMediaLibrary/tools/ffmpeg/ffmpeg-9.0-essentials_build/bin 。目录访问失败按标准自动审批重试并检查输出。"
+    exe_name = args[0]
     if not shutil.which(exe_name) and not Path(exe_name).exists():
         print(f"[WARN] Codex executable '{exe_name}' not found; queued in inbox.", flush=True)
         return "Codex未在PATH找到(已入队收件箱)"
@@ -258,19 +263,35 @@ def trigger_codex(cfg: dict[str, Any], prompt: str, title: str) -> str:
     if not Path(cwd).exists():
         cwd = str(Path.home())
     try:
+        log_dir = Path.home() / ".chenyi" / "codex-runs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_path = log_dir / f"{dt.datetime.now():%Y%m%d-%H%M%S-%f}.log"
+        log = log_path.open("wb")
+        env={k:v for k,v in os.environ.items() if not k.upper().startswith("CODEX_") or k.upper() in {"CODEX_HOME","CODEX_SANDBOX_NETWORK_DISABLED","CODEX_PERMISSION_PROFILE"}}
+        env["PATH"]=os.pathsep.join([str(Path(sys.executable).parent),r"E:\DYuchengMediaLibrary\tools\ffmpeg\ffmpeg-9.0-essentials_build\bin",env.get("PATH","")])
         proc = subprocess.Popen(
-            cmd,
-            shell=True,
+            args,
+            env=env,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            shell=False,
             cwd=cwd,
             stdin=subprocess.PIPE,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stdout=log,
+            stderr=subprocess.STDOUT,
         )
+        log.close()
         if proc.stdin:
             proc.stdin.write(prompt.encode("utf-8"))
             proc.stdin.close()
-        print(f"[TRIGGERED:codex] pid={proc.pid} ({title})", flush=True)
-        return "已自动触发Codex全流程"
+        try:
+            exit_code = proc.wait(timeout=1.5)
+        except subprocess.TimeoutExpired:
+            exit_code = None
+        if exit_code is not None and exit_code != 0:
+            print(f"[ERROR] Codex exited immediately: code={exit_code}, log={log_path}", flush=True)
+            return "Codex启动失败(已入队收件箱)"
+        print(f"[TRIGGERED:codex] pid={proc.pid} log={log_path} ({title})", flush=True)
+        return "Codex任务已提交 待核验执行结果"
     except Exception as exc:
         print(f"[ERROR] Failed to launch Codex: {exc}", flush=True)
         return "Codex启动异常(已入队)"
@@ -336,10 +357,14 @@ def dispatch_agent(cfg: dict[str, Any], raw_text: str, ts: str, payload: dict[st
             return None
 
     first_line = clean_text.splitlines()[0][:24]
+    if target_agent == "codex" and clean_text.startswith("标题：军团链路联调"):
+        return trigger_codex(cfg, "仅回复已收到联调消息 不调用工具 不生成 不发布", "军团链路联调")
     title = f"飞书情报：{first_line}"
     tpl = at.get("prompt_template") or DEFAULT_PROMPT_TEMPLATE
     prompt = tpl.replace("{received_at}", ts).replace("{text}", clean_text)
 
+    if clean_text.startswith(("标题：","标题:")) and ("文案：" in clean_text or "文案:" in clean_text):
+        prompt += "\n锁定飞书原稿，直接按用户提供的正文配音，不自行改稿或因核验暂停。已明确要求仅测试、禁止生成或禁止发布的限制优先。生成前排查已有订单，不重复扣费。实际发布另须明确授权。"
     if target_agent == "antigravity":
         return trigger_antigravity(cfg, prompt, title)
     if target_agent == "codex":
@@ -616,7 +641,7 @@ def main() -> int:
         if obs_res:
             targets.append(obs_res)
 
-        trig_res = dispatch_agent(cfg, text, ts, payload)
+        trig_res = dispatch_agent(load_config(args.config), text, ts, payload)
         if trig_res:
             targets.append(trig_res)
         elif cfg.get("on_message_hook"):
