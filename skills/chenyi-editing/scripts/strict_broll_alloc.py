@@ -309,6 +309,20 @@ def allocate(caps, units, versions, duration, skip_head=7.0, skip_tail=7.0, min_
                 else:
                     continue
                 break
+        # 补位：短稿候选单元少时，把仍满足相邻约束的单元补到 min_shots
+        if len(picked) < k:
+            for u in cand:
+                if len(picked) >= k:
+                    break
+                if any(q["idx"] == u["idx"] for q in picked):
+                    continue
+                bad = False
+                for q in picked:
+                    if abs(q["idx"] - u["idx"]) == 1 and (q["seg"] + u["seg"]) > 4.4:
+                        bad = True
+                if bad:
+                    continue
+                picked.append(dict(u))
         for it in picked:
             it["tag"] = text_tag(it["text"])
         picked.sort(key=lambda x: x["start"])
@@ -316,8 +330,12 @@ def allocate(caps, units, versions, duration, skip_head=7.0, skip_tail=7.0, min_
     return alloc
 
 
-def assign_strict(alloc, pool):
-    used = set()
+def _nk(s):
+    return os.path.normcase(os.path.abspath(s))
+
+
+def assign_strict(alloc, pool, exclude=None):
+    used = {_nk(x) for x in (exclude or ())}
     out, problems = {}, []
     for v in sorted(alloc):
         vv, pf, pt = [], None, None
@@ -329,12 +347,12 @@ def assign_strict(alloc, pool):
                 for p in pool.get(tag, []):
                     cands.append((ti, p))
             fresh = [(ti, p) for ti, p in cands
-                     if p not in used and dur(p) >= need]
+                     if _nk(p) not in used and dur(p) >= need]
             if not fresh:
-                fresh = [(ti, p) for ti, p in cands if p not in used and dur(p) >= need * 0.6]
+                fresh = [(ti, p) for ti, p in cands if _nk(p) not in used and dur(p) >= need * 0.6]
             if not fresh:
                 fresh = [(99, p) for tag, plist in pool.items() for p in plist
-                         if p not in used and dur(p) >= need]
+                         if _nk(p) not in used and dur(p) >= need]
             if not fresh:
                 problems.append("V%d %.1f %s 素材不足" % (v, item["start"], item["tag"]))
                 continue
@@ -351,7 +369,7 @@ def assign_strict(alloc, pool):
             scored.sort(key=lambda x: (-x[0], hashlib.md5(x[1].encode()).hexdigest()))
             top = scored[:14]
             _, pick, tag, folder = top[(v * 5 + item["idx"]) % len(top)]
-            used.add(pick)
+            used.add(_nk(pick))
             pf, pt = folder, tag
             item["path"] = pick
             vv.append(item)
@@ -437,7 +455,8 @@ def main():
     alloc = allocate(caps, units, versions, duration,
                      float(spec.get("skip_head", 7)), float(spec.get("skip_tail", 7)),
                      int(spec.get("min_shots", 4)))
-    alloc, problems = assign_strict(alloc, pool)
+    alloc, problems = assign_strict(alloc, pool, {os.path.normcase(os.path.abspath(x))
+                                                  for x in spec.get("exclude_paths", [])})
     written = write_plans(spec, alloc, caps, versions)
 
     os.makedirs(spec["topic_dir"], exist_ok=True)
