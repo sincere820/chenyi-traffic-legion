@@ -38,18 +38,20 @@ SEEN_MAX = 500
 VALID_AGENTS = ("antigravity", "codex", "doubao", "hook")
 
 DEFAULT_PROMPT_TEMPLATE = (
-    "【飞书机器人实时触发任务】收到标题与文案（时间：{received_at}）：\n\n"
-    "{text}\n\n"
+    "【飞书机器人实时触发任务】收到新任务（时间：{received_at}）：\n\n"
+    "【标题】{title_text}\n"
+    "【口播正文（仅此部分配音，严禁把备注内容念进去）】\n{script_text}\n\n"
+    "【本次备注 / 特殊要求（最高优先执行，严禁配音）】\n{note_text}\n\n"
     "用户已授权全自动执行「陈一流量军团（`chenyi`）」标准全流程，请严格按顺序完成：\n"
-    "1. **内容组·原封不动与断句标点规范**：目前采用**原封不动的内容**发布；若消息中**已有标题则直接用原标题**，**没有标题**再调用 `自动爆款标题`。给数字人/口播用的文案本体必须**做好语义断句与准确标点**（保证停顿自然），补齐 4–6 个标签。\n"
-    "2. **自动生成 8 个不同形象数字人底片**：调用 `ai-video-creation` + `元梦客`（默认语速 1.0–1.1，**严禁减速**，主力音色 1280），**不死板限定固定 8 个 ID**，按选题调性从全库可用形象中灵活挑选 8 个（高表现主力 `12559`、`13543`、`12323`/`12292`、`7907`、`14135`、`15259`–`15263`、`12628`/`12629`、`13544`/`13545`/`13555`–`13557`、`4866` 优先级与占比更高；`14158` 仅国风/禅意选题选；`13695`/`7596`/`11545` 减少使用；`13559`/`13558` 注意底部轻微 DJI 水印），落盘项目 `raw_inputs\\` 并查询一知最新余额。\n"
+    "1. **内容组·原封不动与断句标点规范**：目前采用**原封不动的内容**发布；若【标题】非空则直接用原标题，为空则调用 `自动爆款标题`；【本次备注】只作为本次执行约束（如指定形象/风格/账号/数量），绝不能混入正文配音！给数字人/口播用的文案本体必须**做好语义断句与准确标点**，补齐 4–6 个标签。\n"
+    "2. **自动生成多形象数字人底片（全库轮换）**：调用 `ai-video-creation` + `元梦客`（默认语速 1.0–1.1，**严禁减速**，主力音色 1280）。**禁止总盯着固定几个 ID**，必须从 33 个全库可用形象中**跨选题切换轮着来**（户外/迪拜/香港/大会场/室内/通用等均衡轮换，高表现主力占比略高；`14158` 仅国风/禅意选；`13695`/`7596`/`11545` 减少使用；`13559`/`13558` 注意底部轻微 DJI 水印；若备注有指定则优先按备注），落盘项目 `raw_inputs\\` 并查询一知最新余额。\n"
     "3. **剪辑前先调用运营skills（`auto-publish`）**：按严格 `P1–P8` 优先级与跨选题拉丁方轮换防同质化规则确定每个版本的归属账号，优先把最好的风格、`bgm` 和 `B-roll` 素材分配给大号（`P1–P4`）。\n"
-    "4. **严格调用 `chenyi-editing` 完成 8 版本强差异化精剪**（严禁平台同质化）：\n"
-    "   - 强制**简体中文**字幕、意群断句（<=13字/屏）、**无标点符号**、对照原逐字稿修正 ASR 同音错词；\n"
-    "   - 开头第一句必须纯 A-roll 出镜，开头零等待（<=0.03s），收紧 >0.2s 停顿，语速只允许 1.0–1.1 微调，**严禁低于 1.0 减速**；\n"
-    "   - **8 条之间的 B-roll 素材严禁重复**（仅极个别关键链素材允许复用），做出明显画面差异化！充分利用本地新增 10+ GB 素材及 `E:\\DYuchengMediaLibrary\\assets\\b-roll素材库1-自行检索画面添加.mp4`（可切分镜头用）；涉及**人名、热点、时事、具象实体**本地缺料时，**必须互联网搜索视频或高清图片做 MG 动画**，严禁通用空镜凑数；不加解释性小字；\n"
-    "   - `host_framing` 居中微调、混音 BGM 低于人声 14dB、首帧封面**全部统一采用默认红色封面**（`E:\\DYuchengMediaLibrary\\assets_cover\\1封面.jpg`，待用户后续通知多版本封面后再切换）；\n"
-    "   - 正式 `.mp4`（命名 `V几_对应账号名#标签.mp4`）输出到 `E:\\禹橙IP视频\\`（净空无 `.json`），无 BGM 无封面备份留存项目目录，并确保 `finalize_delivery.py` 自动登记 `待发视频台账.md`（及按开关归档 Obsidian）。\n"
+    "4. **严格调用 `chenyi-editing` 完成强差异化精剪**（严禁平台同质化与历史问题）：\n"
+    "   - **简体中文无标点字幕**：意群断句（<=13字/屏）、**无标点符号**、对照原逐字稿修正 ASR 同音错词；\n"
+    "   - **开头与节奏**：开头第一句必须纯 A-roll 出镜，开头零等待（<=0.03s），收紧 >0.2s 停顿，语速仅允许 1.0–1.1 微调，**严禁低于 1.0 减速**；\n"
+    "   - **构图与边框美学（严禁遮头）**：加边框/风格模板（`CY-011`–`CY-018`）时必须从美学角度匹配数字人景别与色调，先抽帧检查，**绝不允许边框或标题条遮住头顶/面部**（必要时用 `host_framing` 下移或微缩居中）；\n"
+    "   - **8 条 B-roll 零重复 + 时事热点必搜**：8 条之间 B-roll 严禁重复（仅极个别关键链例外），充分利用本地新增 10+ GB 素材及 `E:\\DYuchengMediaLibrary\\assets\\b-roll素材库1-自行检索画面添加.mp4`（可切分镜头）。凡涉及**热点事件、具体新闻、人名、时事**（如救火新闻等），**必须主动去互联网搜索对应真实新闻视频或高清时事图片（做推拉/MG 动画）以画中画或 B-roll 插入**，增强观众代入感，严禁用无关空镜凑数！不加解释性小字；\n"
+    "   - **封面与交付**：混音 BGM 低于人声 14dB、首帧封面**统一采用默认红色封面**（`E:\\DYuchengMediaLibrary\\assets_cover\\1封面.jpg`）；正式 `.mp4`（命名 `V几_对应账号名#标签.mp4`）输出到 `E:\\禹橙IP视频\\`（净空无 `.json`），无 BGM 无封面备份留存项目目录，并确保 `finalize_delivery.py` 自动登记 `待发视频台账.md`（及按开关归档 Obsidian）。\n"
     "5. **交付时再次调用运营skills（`auto-publish`）**：按已验证标准格式输出完整结果（在线预览蓝链、一知最新余额、成片与备份路径、账号映射表、可直接复制给 Codex `skydive` 的发布指令：封面默认不变/地点广州市/原创不勾选、质量检查记录）。"
 )
 
@@ -192,6 +194,25 @@ def maybe_append_obsidian(text: str, ts: str) -> str | None:
     with obs_path.open("a", encoding="utf-8") as f:
         f.write(block)
     return "Obsidian"
+
+
+def parse_intel_fields(text: str) -> tuple[str, str, str]:
+    """Parse 标题： / 文案： / 备注： sections so 备注 is never spoken as script."""
+    import re as _re
+    m = list(_re.finditer(r"(?m)^(标题|文案|备注)\s*[：:]\s*", text))
+    if not m:
+        return "", text.strip(), "无"
+    sections: dict[str, str] = {}
+    for idx, match in enumerate(m):
+        key = match.group(1)
+        start = match.end()
+        end = m[idx + 1].start() if idx + 1 < len(m) else len(text)
+        val = text[start:end].strip()
+        sections[key] = f"{sections[key]}\n{val}".strip() if key in sections and val else val
+    title_val = sections.get("标题", "").strip() or "（未提供，请调用自动爆款标题生成）"
+    script_val = sections.get("文案", "").strip() or text.strip()
+    note_val = sections.get("备注", "").strip() or "无"
+    return title_val, script_val, note_val
 
 
 def resolve_target_agent(cfg: dict[str, Any], text: str) -> tuple[str, str]:
@@ -533,15 +554,22 @@ def dispatch_agent(
             print(f"[SKIP-TRIGGER] Matched ignore prefix: {prefix}", flush=True)
             return None
 
-    first_line = clean_text.splitlines()[0][:24]
+    title_val, script_val, note_val = parse_intel_fields(clean_text)
+    first_line = (title_val if not title_val.startswith("（") else clean_text.splitlines()[0])[:24]
     if target_agent == "codex" and clean_text.startswith("标题：军团链路联调"):
         return trigger_codex(cfg, "仅回复已收到联调消息 不调用工具 不生成 不发布", "军团链路联调", api_client, message_id)
     title = f"飞书情报：{first_line}"
     tpl = at.get("prompt_template") or DEFAULT_PROMPT_TEMPLATE
-    prompt = tpl.replace("{received_at}", ts).replace("{text}", clean_text)
+    prompt = (
+        tpl.replace("{received_at}", ts)
+        .replace("{text}", clean_text)
+        .replace("{title_text}", title_val)
+        .replace("{script_text}", script_val)
+        .replace("{note_text}", note_val)
+    )
 
     if clean_text.startswith(("标题：","标题:")) and ("文案：" in clean_text or "文案:" in clean_text):
-        prompt += "\n锁定飞书原稿，直接按用户提供的正文配音，不自行改稿或因核验暂停。已明确要求仅测试、禁止生成或禁止发布的限制优先。生成前排查已有订单，不重复扣费。实际发布另须明确授权。"
+        prompt += "\n锁定飞书原稿，直接按【口播正文】配音（严禁把【备注】念进配音），不自行改稿或因核验暂停。已明确要求仅测试、禁止生成或禁止发布的限制优先。生成前排查已有订单，不重复扣费。实际发布另须明确授权。"
     if target_agent == "antigravity":
         return trigger_antigravity(cfg, prompt, title, api_client, message_id)
     if target_agent == "codex":

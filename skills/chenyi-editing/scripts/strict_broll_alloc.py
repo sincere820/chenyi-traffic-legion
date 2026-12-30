@@ -334,8 +334,20 @@ def _nk(s):
     return os.path.normcase(os.path.abspath(s))
 
 
-def assign_strict(alloc, pool, exclude=None):
+_SHA_MAP = {}
+
+
+def _sha(p):
+    v = _SHA_MAP.get(p)
+    if v is None:
+        v = sha256(p)
+        _SHA_MAP[p] = v
+    return v
+
+
+def assign_strict(alloc, pool, exclude=None, exclude_sha=None):
     used = {_nk(x) for x in (exclude or ())}
+    used_sha = set(exclude_sha or ())
     out, problems = {}, []
     for v in sorted(alloc):
         vv, pf, pt = [], None, None
@@ -347,12 +359,12 @@ def assign_strict(alloc, pool, exclude=None):
                 for p in pool.get(tag, []):
                     cands.append((ti, p))
             fresh = [(ti, p) for ti, p in cands
-                     if _nk(p) not in used and dur(p) >= need]
+                     if _nk(p) not in used and _sha(p) not in used_sha and dur(p) >= need]
             if not fresh:
-                fresh = [(ti, p) for ti, p in cands if _nk(p) not in used and dur(p) >= need * 0.6]
+                fresh = [(ti, p) for ti, p in cands if _nk(p) not in used and _sha(p) not in used_sha and dur(p) >= need * 0.6]
             if not fresh:
                 fresh = [(99, p) for tag, plist in pool.items() for p in plist
-                         if _nk(p) not in used and dur(p) >= need]
+                         if _nk(p) not in used and _sha(p) not in used_sha and dur(p) >= need]
             if not fresh:
                 problems.append("V%d %.1f %s 素材不足" % (v, item["start"], item["tag"]))
                 continue
@@ -370,6 +382,7 @@ def assign_strict(alloc, pool, exclude=None):
             top = scored[:14]
             _, pick, tag, folder = top[(v * 5 + item["idx"]) % len(top)]
             used.add(_nk(pick))
+            used_sha.add(_sha(pick))
             pf, pt = folder, tag
             item["path"] = pick
             vv.append(item)
@@ -455,8 +468,8 @@ def main():
     alloc = allocate(caps, units, versions, duration,
                      float(spec.get("skip_head", 7)), float(spec.get("skip_tail", 7)),
                      int(spec.get("min_shots", 4)))
-    alloc, problems = assign_strict(alloc, pool, {os.path.normcase(os.path.abspath(x))
-                                                  for x in spec.get("exclude_paths", [])})
+    alloc, problems = assign_strict(alloc, pool, {_nk(x) for x in spec.get("exclude_paths", [])},
+                                    set(spec.get("exclude_sha", [])))
     written = write_plans(spec, alloc, caps, versions)
 
     os.makedirs(spec["topic_dir"], exist_ok=True)

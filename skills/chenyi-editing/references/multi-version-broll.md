@@ -127,3 +127,5 @@ python scripts/audit_broll_variants.py \
 4. **相位选材会漏掉可用单元**：按相位等距取点时若命中相邻单元被判废，后面没有补位逻辑，长稿无感但短稿会直接掉到 20% 覆盖率。`allocate()` 已加补位 pass：主循环结束后按时间顺序补齐仍满足相邻约束的单元，直到达到 `min_shots`。
 5. **BGM 短于成片必须先做循环**：`finalize_delivery.py` 遇到音乐时长不足会直接抛 `Music is too short`（设计如此，禁止静默截断）。219.87s 的《命里有时》用 213.0s 的温情 BGM 和 167.2s 的 intro 都要先 `acrossfade=d=2` 两遍拼长，落成 `music_prep/*_loop.wav`，再用 `-MusicMap` 以绝对路径覆盖默认 BGM 表。
 6. **批量参数化**：`run_topic.ps1` 支持 `-MusicMap <json>`（v→音乐绝对路径），其余仍按 8 套 CY 风格、封面比例 0.42/0.38、`--music-mode measured --music-below-db 14` 统一出片。
+7. **跨选题排他要按内容哈希，不能只按路径**：素材库里存在同一段素材的多个副本（`assets\工厂2.mp4` 与 `assets\十六个忠告12.3\工厂2.mp4` 内容相同），池子按 sha 去重只保留其中一条路径；若排除表只存路径，第 1 条用的旧路径与后续选题选中的新路径对不上，仍会撞内容（实测漏掉 29 处）。`strict_broll_alloc.py` 现支持 `spec.exclude_sha`，`assign_strict()` 的候选过滤同时比对 `normcase(abspath)` 与 `sha256`，选中后也把哈希写入 `used_sha`，做到「排除表 + 本次运行」双重锁死。
+8. **放行门**：交付前用 `audit_report.py` 口径复核——七条 ×8 版共 870 镜，`内容唯一` 必须等于 `总镜头数`，同选题内、跨选题均 0 才算过。
