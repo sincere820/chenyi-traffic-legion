@@ -20,6 +20,8 @@ import shutil
 import shlex
 import subprocess
 import sys
+import threading
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -28,6 +30,8 @@ from typing import Any
 DEFAULT_FEISHU_CFG = Path.home() / ".chenyi" / "feishu.json"
 DEFAULT_GLOBAL_CFG = Path.home() / ".chenyi" / "config.json"
 DEFAULT_BRIDGE_CFG = Path.home() / ".chenyi" / "antigravity_bridge.json"
+DEFAULT_PID_FILE = Path.home() / ".chenyi" / "feishu_bot.pid"
+DEFAULT_OUTPUT_DIR = Path(r"E:\禹橙IP视频")
 STARTUP_DIR = Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
 STARTUP_VBS = STARTUP_DIR / "陈一情报收集助手.vbs"
 SEEN_MAX = 500
@@ -204,7 +208,154 @@ def resolve_target_agent(cfg: dict[str, Any], text: str) -> tuple[str, str]:
     return default_agent, stripped
 
 
-def trigger_antigravity(cfg: dict[str, Any], prompt: str, title: str) -> str:
+def format_elapsed(seconds: float) -> str:
+    secs = max(0, int(seconds))
+    mins, rem = divmod(secs, 60)
+    hours, mins = divmod(mins, 60)
+    if hours:
+        return f"{hours}小时{mins}分{rem}秒"
+    if mins:
+        return f"{mins}分{rem}秒"
+    return f"{rem}秒"
+
+
+def list_recent_mp4s(since_ts: float, limit: int = 8) -> list[str]:
+    if not DEFAULT_OUTPUT_DIR.exists():
+        return []
+    hits: list[tuple[float, str]] = []
+    try:
+        for p in DEFAULT_OUTPUT_DIR.glob("*.mp4"):
+            mtime = p.stat().st_mtime
+            if mtime >= since_ts:
+                hits.append((mtime, p.name))
+    except Exception:
+        return []
+    hits.sort(reverse=True)
+    return [name for _, name in hits[:limit]]
+
+
+def ensure_single_instance() -> None:
+    """Terminate any older feishu_bot.py instance so only one WebSocket client stays active."""
+    DEFAULT_PID_FILE.parent.mkdir(parents=True, exist_ok=True)
+    my_pid = os.getpid()
+    if DEFAULT_PID_FILE.exists():
+        try:
+            old_pid = int(DEFAULT_PID_FILE.read_text(encoding="utf-8").strip())
+            if old_pid and old_pid != my_pid:
+                subprocess.run(
+                    ["taskkill", "/F", "/PID", str(old_pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+        except Exception:
+            pass
+    DEFAULT_PID_FILE.write_text(str(my_pid), encoding="utf-8")
+
+
+def watch_codex_completion(
+    api_client: Any,
+    message_id: str,
+    proc: subprocess.Popen[Any],
+    title: str,
+    log_path: Path,
+    started_at: float,
+) -> None:
+    try:
+        rc = proc.wait()
+        elapsed = format_elapsed(time.time() - started_at)
+        mp4s = list_recent_mp4s(started_at)
+        if rc == 0:
+            lines = [f"✅ Codex 剪辑完成：《{title.removeprefix('飞书情报：')}》", f"耗时：{elapsed}"]
+            if mp4s:
+                lines.append(f"新增成片（{len(mp4s)} 条）：")
+                lines.extend(f"- {name}" for name in mp4s)
+            else:
+                lines.append(f"日志：{log_path}")
+        else:
+            lines = [
+                f"❌ Codex 执行异常（退出码 {rc}）：《{title.removeprefix('飞书情报：')}》",
+                f"耗时：{elapsed}",
+                f"请查看日志：{log_path}",
+            ]
+        reply_message(api_client, message_id, "\n".join(lines))
+        print(f"[DONE:codex] rc={rc} elapsed={elapsed} ({title})", flush=True)
+    except Exception as exc:
+        print(f"[WARN] Codex watcher error: {exc}", flush=True)
+
+
+def watch_antigravity_completion(
+    api_client: Any,
+    message_id: str,
+    addr: str,
+    csrf: str,
+    conv_id: str,
+    title: str,
+    started_at: float,
+) -> None:
+    url = f"http://{addr}/product.v1.ConversationService/GetConversation"
+    saw_running = False
+    idle_streak = 0
+    max_wait_sec = 3 * 3600
+    try:
+        while time.time() - started_at < max_wait_sec:
+            time.sleep(20)
+            req = urllib.request.Request(
+                url,
+                data=json.dumps({"conversationId": conv_id}).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "Connect-Protocol-Version": "1",
+                    "x-antigravity-csrf-token": csrf,
+                },
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+            except Exception:
+                continue
+
+            state = (data.get("conversation") or data).get("state") or {}
+            run_state = str(state.get("runState") or "")
+            if run_state == "RUN_STATE_RUNNING":
+                saw_running = True
+                idle_streak = 0
+                continue
+            if run_state == "RUN_STATE_CANCELLING":
+                elapsed = format_elapsed(time.time() - started_at)
+                reply_message(
+                    api_client,
+                    message_id,
+                    f"⚠️ Antigravity 任务已停止/取消：《{title.removeprefix('飞书情报：')}》\n耗时：{elapsed}",
+                )
+                return
+            if run_state == "RUN_STATE_IDLE":
+                idle_streak += 1
+                if saw_running or idle_streak >= 2:
+                    elapsed = format_elapsed(time.time() - started_at)
+                    mp4s = list_recent_mp4s(started_at)
+                    lines = [f"✅ Antigravity 任务已完成：《{title.removeprefix('飞书情报：')}》", f"耗时：{elapsed}"]
+                    if mp4s:
+                        lines.append(f"新增成片（{len(mp4s)} 条）：")
+                        lines.extend(f"- {name}" for name in mp4s)
+                    else:
+                        summary = str(state.get("summary") or "").strip()
+                        if summary:
+                            lines.append(f"摘要：{summary[:120]}")
+                    reply_message(api_client, message_id, "\n".join(lines))
+                    print(f"[DONE:antigravity] {conv_id} elapsed={elapsed}", flush=True)
+                    return
+    except Exception as exc:
+        print(f"[WARN] Antigravity watcher error: {exc}", flush=True)
+
+
+def trigger_antigravity(
+    cfg: dict[str, Any],
+    prompt: str,
+    title: str,
+    api_client: Any = None,
+    message_id: str = "",
+) -> str:
     at = cfg.get("auto_trigger") or {}
     ag_cfg = (at.get("agents") or {}).get("antigravity") or {}
     addr, csrf, proj = get_bridge_credentials()
@@ -237,7 +388,13 @@ def trigger_antigravity(cfg: dict[str, Any], prompt: str, title: str) -> str:
             resp_data = json.loads(resp.read().decode("utf-8"))
             conv_id = ((resp_data.get("conversation") or {}).get("id")) or ""
             print(f"[TRIGGERED:antigravity] {conv_id} ({title})", flush=True)
-            return "已自动触发Antigravity全流程"
+            if api_client and message_id and conv_id:
+                threading.Thread(
+                    target=watch_antigravity_completion,
+                    args=(api_client, message_id, addr, csrf, conv_id, title, time.time()),
+                    daemon=True,
+                ).start()
+            return "已自动触发Antigravity全流程 🚀"
     except urllib.error.URLError as exc:
         print(f"[ERROR] Failed to trigger Antigravity ({addr}): {exc}", flush=True)
         return "Antigravity未响应(已入队)"
@@ -246,7 +403,13 @@ def trigger_antigravity(cfg: dict[str, Any], prompt: str, title: str) -> str:
         return "触发异常(已入队)"
 
 
-def trigger_codex(cfg: dict[str, Any], prompt: str, title: str) -> str:
+def trigger_codex(
+    cfg: dict[str, Any],
+    prompt: str,
+    title: str,
+    api_client: Any = None,
+    message_id: str = "",
+) -> str:
     at = cfg.get("auto_trigger") or {}
     codex_cfg = (at.get("agents") or {}).get("codex") or {}
     cmd = (codex_cfg.get("command") or "codex exec -").strip()
@@ -269,20 +432,21 @@ def trigger_codex(cfg: dict[str, Any], prompt: str, title: str) -> str:
         log = log_path.open("wb")
         env={k:v for k,v in os.environ.items() if not k.upper().startswith("CODEX_") or k.upper() in {"CODEX_HOME","CODEX_SANDBOX_NETWORK_DISABLED","CODEX_PERMISSION_PROFILE"}}
         env["PATH"]=os.pathsep.join([str(Path(sys.executable).parent),r"E:\DYuchengMediaLibrary\tools\ffmpeg\ffmpeg-9.0-essentials_build\bin",env.get("PATH","")])
+        prompt_path = log_path.with_suffix(".prompt.txt")
+        prompt_path.write_text(prompt, encoding="utf-8")
+        prompt_input = prompt_path.open("rb")
         proc = subprocess.Popen(
             args,
             env=env,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             shell=False,
             cwd=cwd,
-            stdin=subprocess.PIPE,
+            stdin=prompt_input,
             stdout=log,
             stderr=subprocess.STDOUT,
         )
         log.close()
-        if proc.stdin:
-            proc.stdin.write(prompt.encode("utf-8"))
-            proc.stdin.close()
+        prompt_input.close()
         try:
             exit_code = proc.wait(timeout=1.5)
         except subprocess.TimeoutExpired:
@@ -291,7 +455,13 @@ def trigger_codex(cfg: dict[str, Any], prompt: str, title: str) -> str:
             print(f"[ERROR] Codex exited immediately: code={exit_code}, log={log_path}", flush=True)
             return "Codex启动失败(已入队收件箱)"
         print(f"[TRIGGERED:codex] pid={proc.pid} log={log_path} ({title})", flush=True)
-        return "Codex任务已提交 待核验执行结果"
+        if api_client and message_id:
+            threading.Thread(
+                target=watch_codex_completion,
+                args=(api_client, message_id, proc, title, log_path, time.time()),
+                daemon=True,
+            ).start()
+        return f"已启动Codex剪辑 🚀（PID:{proc.pid}，完成后自动回推）"
     except Exception as exc:
         print(f"[ERROR] Failed to launch Codex: {exc}", flush=True)
         return "Codex启动异常(已入队)"
@@ -342,7 +512,14 @@ def trigger_doubao(cfg: dict[str, Any], prompt: str, payload: dict[str, Any]) ->
     return "已入队(豆包需配置webhook_url或command)"
 
 
-def dispatch_agent(cfg: dict[str, Any], raw_text: str, ts: str, payload: dict[str, Any]) -> str | None:
+def dispatch_agent(
+    cfg: dict[str, Any],
+    raw_text: str,
+    ts: str,
+    payload: dict[str, Any],
+    api_client: Any = None,
+    message_id: str = "",
+) -> str | None:
     at = cfg.get("auto_trigger") or {}
     if not at.get("enabled"):
         return None
@@ -358,7 +535,7 @@ def dispatch_agent(cfg: dict[str, Any], raw_text: str, ts: str, payload: dict[st
 
     first_line = clean_text.splitlines()[0][:24]
     if target_agent == "codex" and clean_text.startswith("标题：军团链路联调"):
-        return trigger_codex(cfg, "仅回复已收到联调消息 不调用工具 不生成 不发布", "军团链路联调")
+        return trigger_codex(cfg, "仅回复已收到联调消息 不调用工具 不生成 不发布", "军团链路联调", api_client, message_id)
     title = f"飞书情报：{first_line}"
     tpl = at.get("prompt_template") or DEFAULT_PROMPT_TEMPLATE
     prompt = tpl.replace("{received_at}", ts).replace("{text}", clean_text)
@@ -366,9 +543,9 @@ def dispatch_agent(cfg: dict[str, Any], raw_text: str, ts: str, payload: dict[st
     if clean_text.startswith(("标题：","标题:")) and ("文案：" in clean_text or "文案:" in clean_text):
         prompt += "\n锁定飞书原稿，直接按用户提供的正文配音，不自行改稿或因核验暂停。已明确要求仅测试、禁止生成或禁止发布的限制优先。生成前排查已有订单，不重复扣费。实际发布另须明确授权。"
     if target_agent == "antigravity":
-        return trigger_antigravity(cfg, prompt, title)
+        return trigger_antigravity(cfg, prompt, title, api_client, message_id)
     if target_agent == "codex":
-        return trigger_codex(cfg, prompt, title)
+        return trigger_codex(cfg, prompt, title, api_client, message_id)
     if target_agent == "doubao":
         return trigger_doubao(cfg, prompt, payload)
     if target_agent == "hook":
@@ -379,7 +556,7 @@ def dispatch_agent(cfg: dict[str, Any], raw_text: str, ts: str, payload: dict[st
         return "未配置on_message_hook(已入队)"
 
     print(f"[WARN] Unknown agent '{target_agent}', falling back to antigravity.", flush=True)
-    return trigger_antigravity(cfg, prompt, title)
+    return trigger_antigravity(cfg, prompt, title, api_client, message_id)
 
 
 def write_bitable(client: Any, cfg: dict[str, Any], text: str, ts: str) -> str | None:
@@ -641,7 +818,7 @@ def main() -> int:
         if obs_res:
             targets.append(obs_res)
 
-        trig_res = dispatch_agent(load_config(args.config), text, ts, payload)
+        trig_res = dispatch_agent(load_config(args.config), text, ts, payload, api_client, msg_id)
         if trig_res:
             targets.append(trig_res)
         elif cfg.get("on_message_hook"):
@@ -663,7 +840,8 @@ def main() -> int:
         event_handler=handler,
         log_level=lark.LogLevel.INFO,
     )
-    print(f"[START] Feishu bot listening (default_agent={cfg['auto_trigger']['agent']}) ...", flush=True)
+    ensure_single_instance()
+    print(f"[START] Feishu bot listening (pid={os.getpid()}, default_agent={cfg['auto_trigger']['agent']}) ...", flush=True)
     ws_client.start()
     return 0
 

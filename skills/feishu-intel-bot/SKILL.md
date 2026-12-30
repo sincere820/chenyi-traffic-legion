@@ -119,3 +119,10 @@ python scripts/feishu_bot.py
    在飞书发送文案时在最前面加上 `@codex`、`@antigravity` 或 `@doubao`（如 `@codex 标题：...`），该条会临时路由到对应 Agent，下一条依然走默认 Agent。
 
 > **说明**：同一份机器人脚本本身就是跨 Agent 的“总入口”，它只负责接收、落盘、去重和转发；下游无论是调 Antigravity、Codex 还是豆包，都不需要在飞书后台重复开第二个应用。
+
+### 3. 飞书双向进度通知 & 单实例互斥（Codex + Antigravity 通用）
+- **开始通知**：收到消息并触发后，飞书秒回 `已同步写入 ✅（...已自动触发Antigravity全流程 🚀 / 已启动Codex剪辑 🚀）`。
+- **完成/异常回推**：后台守护线程会自动盯住该任务，完成后在原消息下**自动再回一条**：
+  - **Codex**：监听子进程退出，回推耗时 + 本轮新增 `.mp4` 成片清单（若异常退出则回推退出码与日志路径）。
+  - **Antigravity**：每 20 秒轮询 `ConversationService/GetConversation`，当状态从 `RUNNING` 转为 `IDLE`（或取消）时，回推耗时 + 本轮新增 `.mp4` 成片清单（或摘要）。
+- **单实例互斥**：启动时通过 `~/.chenyi/feishu_bot.pid` 自动清理旧进程，避免多个进程抢同一条飞书消息。
