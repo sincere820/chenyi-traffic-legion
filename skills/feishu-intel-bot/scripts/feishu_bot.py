@@ -31,6 +31,7 @@ DEFAULT_FEISHU_CFG = Path.home() / ".chenyi" / "feishu.json"
 DEFAULT_GLOBAL_CFG = Path.home() / ".chenyi" / "config.json"
 DEFAULT_BRIDGE_CFG = Path.home() / ".chenyi" / "antigravity_bridge.json"
 DEFAULT_PID_FILE = Path.home() / ".chenyi" / "feishu_bot.pid"
+DEFAULT_SEEN_FILE = Path.home() / ".chenyi" / "seen_messages.json"
 DEFAULT_OUTPUT_DIR = Path(r"E:\禹橙IP视频")
 STARTUP_DIR = Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
 STARTUP_VBS = STARTUP_DIR / "陈一情报收集助手.vbs"
@@ -799,24 +800,72 @@ def main() -> int:
 
     seen_ids: list[str] = []
     seen_set: set[str] = set()
+    seen_lock = threading.Lock()
     inbox_path = Path(cfg["inbox_jsonl"])
+    known_chats: set[str] = set()
+    bot_start_ms = int(time.time() * 1000)
 
-    def on_message(data: P2ImMessageReceiveV1) -> None:
-        event = data.event
-        if not event or not event.message:
-            return
-        msg = event.message
-        msg_id = msg.message_id or ""
-        if msg_id in seen_set:
-            return
-        if msg_id:
-            seen_set.add(msg_id)
-            seen_ids.append(msg_id)
-            if len(seen_ids) > SEEN_MAX:
-                old = seen_ids.pop(0)
-                seen_set.discard(old)
+    # Seed seen_set and known_chats from persistent cache + inbox so restarts never replay old messages
+    if DEFAULT_SEEN_FILE.exists():
+        try:
+            cached_seen = json.loads(DEFAULT_SEEN_FILE.read_text(encoding="utf-8"))
+            if isinstance(cached_seen, list):
+                for mid in cached_seen[-SEEN_MAX:]:
+                    if mid and mid not in seen_set:
+                        seen_set.add(mid)
+                        seen_ids.append(mid)
+        except Exception:
+            pass
+    if inbox_path.exists():
+        try:
+            for line in inbox_path.read_text(encoding="utf-8").splitlines()[-200:]:
+                if not line.strip():
+                    continue
+                rec = json.loads(line)
+                mid = rec.get("message_id") or ""
+                cid = rec.get("chat_id") or ""
+                if cid:
+                    known_chats.add(cid)
+                if mid and mid not in seen_set:
+                    seen_set.add(mid)
+                    seen_ids.append(mid)
+        except Exception:
+            pass
 
-        text = extract_text(msg.message_type or "", msg.content or "")
+    def mark_seen(msg_id: str) -> bool:
+        with seen_lock:
+            if msg_id in seen_set:
+                return False
+            if msg_id:
+                seen_set.add(msg_id)
+                seen_ids.append(msg_id)
+                if len(seen_ids) > SEEN_MAX:
+                    old = seen_ids.pop(0)
+                    seen_set.discard(old)
+                try:
+                    DEFAULT_SEEN_FILE.parent.mkdir(parents=True, exist_ok=True)
+                    DEFAULT_SEEN_FILE.write_text(
+                        json.dumps(seen_ids[-SEEN_MAX:], ensure_ascii=False),
+                        encoding="utf-8",
+                    )
+                except Exception:
+                    pass
+            return True
+
+    def process_incoming(
+        msg_id: str,
+        chat_id: str,
+        chat_type: str,
+        msg_type: str,
+        content_raw: str,
+        source: str = "ws",
+    ) -> None:
+        if not mark_seen(msg_id):
+            return
+        if chat_id:
+            known_chats.add(chat_id)
+
+        text = extract_text(msg_type, content_raw)
         if not text:
             return
 
@@ -824,12 +873,12 @@ def main() -> int:
         payload = {
             "received_at": ts,
             "message_id": msg_id,
-            "chat_id": msg.chat_id or "",
-            "chat_type": msg.chat_type or "",
-            "message_type": msg.message_type or "",
+            "chat_id": chat_id,
+            "chat_type": chat_type,
+            "message_type": msg_type,
             "text": text,
         }
-        print(f"[RECV] {ts} | {msg_id} | {text[:80]}", flush=True)
+        print(f"[RECV:{source}] {ts} | {msg_id} | {text[:80]}", flush=True)
 
         targets: list[str] = []
         targets.append(append_local_inbox(inbox_path, payload))
@@ -856,6 +905,69 @@ def main() -> int:
         suffix = f"（{'、'.join(targets)}）" if targets else ""
         reply_message(api_client, msg_id, f"{reply_tpl}{suffix}")
 
+    def on_message(data: P2ImMessageReceiveV1) -> None:
+        event = data.event
+        if not event or not event.message:
+            return
+        msg = event.message
+        process_incoming(
+            msg.message_id or "",
+            msg.chat_id or "",
+            msg.chat_type or "",
+            msg.message_type or "",
+            msg.content or "",
+            source="ws",
+        )
+
+    def poll_known_chats() -> None:
+        """Fallback REST poller every 10s in case Feishu WebSocket misses an event."""
+        from lark_oapi.api.im.v1 import ListMessageRequest
+
+        while True:
+            time.sleep(10)
+            for cid in list(known_chats):
+                try:
+                    req = (
+                        ListMessageRequest.builder()
+                        .container_id_type("chat")
+                        .container_id(cid)
+                        .sort_type("ByCreateTimeDesc")
+                        .page_size(5)
+                        .build()
+                    )
+                    resp = api_client.im.v1.message.list(req)
+                    if not resp.success() or not resp.data or not resp.data.items:
+                        continue
+                    for m in reversed(resp.data.items):
+                        if m.deleted:
+                            continue
+                        if not m.sender or m.sender.sender_type != "user":
+                            continue
+                        try:
+                            ctime = int(m.create_time or 0)
+                        except Exception:
+                            ctime = 0
+                        if ctime and ctime < bot_start_ms:
+                            continue
+                        mid = m.message_id or ""
+                        if not mid:
+                            continue
+                        with seen_lock:
+                            already = mid in seen_set
+                        if already:
+                            continue
+                        content_raw = (m.body.content if m.body else "") or ""
+                        process_incoming(
+                            mid,
+                            cid,
+                            "p2p",
+                            m.msg_type or "text",
+                            content_raw,
+                            source="poll",
+                        )
+                except Exception as exc:
+                    print(f"[WARN] Fallback poll error ({cid}): {exc}", flush=True)
+
     handler = (
         lark.EventDispatcherHandler.builder("", "")
         .register_p2_im_message_receive_v1(on_message)
@@ -869,7 +981,8 @@ def main() -> int:
         log_level=lark.LogLevel.INFO,
     )
     ensure_single_instance()
-    print(f"[START] Feishu bot listening (pid={os.getpid()}, default_agent={cfg['auto_trigger']['agent']}) ...", flush=True)
+    threading.Thread(target=poll_known_chats, daemon=True).start()
+    print(f"[START] Feishu bot listening (pid={os.getpid()}, default_agent={cfg['auto_trigger']['agent']}, fallback_poll=10s) ...", flush=True)
     ws_client.start()
     return 0
 
