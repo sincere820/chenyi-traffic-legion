@@ -146,8 +146,14 @@ def composite_video(plan,profile,profile_path,visual,master,out,folder,duration,
         if r.returncode:raise RuntimeError(r.stderr.decode('utf8','replace')[-4000:])
     run([ffmpeg,'-nostdin','-v','error','-filter_threads','2','-threads','2','-y','-f','concat','-safe','0','-i',listing,'-r',fps,'-frames:v',total,'-c:v','qtrle','-pix_fmt','argb',track])
     x0,y0,x1,y1=profile['viewport'];width=x1-x0;height=y1-y0
+    crop_filter=f'crop={width}:{height}'
+    if width!=1080 or height!=1920:
+        from auto_host_framing import detect_face_box,compute_viewport_crop_xy
+        face=detect_face_box(master,ffmpeg=ffmpeg)
+        cx_px,cy_px=compute_viewport_crop_xy(face,1080,1920,width,height)
+        crop_filter=f'crop={width}:{height}:{cx_px}:{cy_px}'
     frame_graph='[front][2:v]overlay=0:0' if overlaid else f'[2:v][front]overlay={x0}:{y0}'
-    graph=f'[0:v]scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height}[front];{frame_graph}[framed];[framed][3:v]overlay=0:0[fixed];[fixed][4:v]overlay=0:0[v]'
+    graph=f'[0:v]scale={width}:{height}:force_original_aspect_ratio=increase,{crop_filter}[front];{frame_graph}[framed];[framed][3:v]overlay=0:0[fixed];[fixed][4:v]overlay=0:0[v]'
     run([ffmpeg,'-nostdin','-v','error','-filter_complex_threads','2','-threads','2','-n','-i',visual,'-i',master,'-framerate','30','-loop','1','-i',bg,'-framerate','30','-loop','1','-i',layers/'static.png','-i',track,'-filter_complex',graph,'-map','[v]','-map','1:a:0','-t',duration,'-r',fps,'-frames:v',total,'-c:v','libx264','-preset','veryfast','-crf','18','-threads','2','-pix_fmt','yuv420p','-c:a','aac','-b:a','192k','-movflags','+faststart',out])
 
 def main():

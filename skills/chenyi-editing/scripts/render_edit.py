@@ -143,11 +143,22 @@ def main():
         if sp.get('zoom',1)!=1 or sp.get('focus_y',.5)!=.5:
             ww=round(1080*sp.get('zoom',1)/2)*2;hh=round(1920*sp.get('zoom',1)/2)*2
             vfilter=f"scale={ww}:{hh}:force_original_aspect_ratio=increase,crop=1080:1920:(in_w-1080)*{sp.get('focus_x',.5)}:(in_h-1920)*{sp.get('focus_y',.5)},fps={fps},setsar=1"
-        if sp['kind']=='host' and p.get('host_framing'):
-            framing=p['host_framing'];zoom=framing.get('zoom',1)
-            if not 1<=zoom<=3 or not all(0<=framing.get(k,.5)<=1 for k in ('crop_x','crop_y')):raise ValueError('Invalid host framing')
-            ww=round(1080*zoom/2)*2;hh=round(1920*zoom/2)*2
-            vfilter=f"scale={ww}:{hh},crop=1080:1920:(in_w-1080)*{framing.get('crop_x',.5)}:(in_h-1920)*{framing.get('crop_y',.5)},fps={fps},setsar=1"
+        if sp['kind']=='host':
+            framing=p.get('host_framing')
+            if not framing and p.get('auto_framing',True):
+                from auto_host_framing import compute_auto_host_framing
+                from style_registry import load_style
+                prof=None
+                st_name=(p.get('style') or {}).get('name') or (p.get('style') or {}).get('id')
+                if st_name:
+                    try:_,prof=load_style(st_name)
+                    except Exception:prof=None
+                framing=compute_auto_host_framing(sp['path'],profile=prof,ffmpeg=ff)
+            if framing:
+                zoom=framing.get('zoom',1)
+                if not 1<=zoom<=3 or not all(0<=framing.get(k,.5)<=1 for k in ('crop_x','crop_y')):raise ValueError('Invalid host framing')
+                ww=round(1080*zoom/2)*2;hh=round(1920*zoom/2)*2
+                vfilter=f"scale={ww}:{hh},crop=1080:1920:(in_w-1080)*{framing.get('crop_x',.5)}:(in_h-1920)*{framing.get('crop_y',.5)},fps={fps},setsar=1"
         elif sp['kind']=='broll' and sp.get('media_type')!='image' and not sp.get('zoom'):
             vm=next(x for x in probe(fp,sp['path'])['streams'] if x['codec_type']=='video')
             if int(vm['width'])>int(vm['height']):
